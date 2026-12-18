@@ -85,6 +85,9 @@ python -m pip install -r requirements-rtx-spark.txt
 python -m pip check
 ```
 
+Each sample uses one application-created CUDA stream for input preparation,
+effect execution, and output copies.
+
 Video Super Resolution Sample
 -----------------------------
 
@@ -182,19 +185,28 @@ python true_hdr.py --luminance 1000 --saturation 120
 
 # Skip the DL-Debander pass (faster; may show banding on gradients)
 python true_hdr.py --debanding-off
+
+# Convert a 10-bit SDR source (output is always HDR10 Main10)
+python true_hdr.py -i path/to/10bit_sdr_input.mp4 -o path/to/hdr10_output.mp4
 ```
 
-The sample accepts any SDR video PyAV can decode (RGB8 pipeline). It runs
-TrueHDR to produce packed RGB10A2 output, wraps that in an FFmpeg
-`x2bgr10le` frame, and writes an HEVC Main10 (`yuv420p10le`) file tagged
-with HDR10 signalling: BT.2020 primaries, ST.2084 (PQ) transfer, BT.2020
-non-constant luminance matrix, limited range. `hevc_nvenc` is preferred;
+The sample accepts any SDR video PyAV can decode. It auto-detects the input
+bit depth: 8-bit sources go through the RGB8 input path and 10-bit sources
+(for example `yuv420p10le`) go through the packed RGB10A2 input path, with
+no change in command line. Note that "RGB10A2 input" means 10-bit SDR
+(full-range Rec. 709/D65, gamma 2.2); feeding already-HDR PQ/BT.2020
+content on this input would lead to incorrect results. TrueHDR's output
+is always 10-bit
+HDR10, regardless of the input bit depth: packed RGB10A2 wrapped in an
+FFmpeg `x2bgr10le` frame and written as HEVC Main10 (`yuv420p10le`) tagged
+with HDR10 signalling (BT.2020 primaries, ST.2084 / PQ transfer, BT.2020
+non-constant luminance matrix, limited range). `hevc_nvenc` is preferred;
 `libx265` is used as a fallback.
 
 If you need to inspect the raw TrueHDR output rather than encoding it,
-`video_io_utils.py` includes an `unpack_rgb10a2()` helper that turns the
+`video_io.py` includes an `unpack_rgb10a2()` helper that turns the
 packed `(H, W)` uint32 words into per-channel R/G/B/A planes. Import it
-as `from video_io_utils import unpack_rgb10a2`; pass either a PyTorch
+as `from video_io import unpack_rgb10a2`; pass either a PyTorch
 tensor or a NumPy array and it returns the matching type.
 
 TrueHDR Sample — Command-Line Reference
@@ -202,7 +214,7 @@ TrueHDR Sample — Command-Line Reference
 
 | Argument            | Description |
 |---------------------|-------------|
-| `-i`, `--input`     | The input SDR video file path. Default: `assets/Drift_RUN_Master_Custom.mp4` (relative to the script location) |
+| `-i`, `--input`     | The input SDR video file path. Eight-bit and 10-bit SDR sources are detected automatically. Default: `assets/Drift_RUN_Master_Custom.mp4` (relative to the script location) |
 | `-o`, `--output`    | The output HDR10 (HEVC Main10) video file path. Default: `output/sample_truehdr.mp4` (relative to the script location) |
 | `--contrast`        | Contrast tunable. Range: `0..200`. Default: `100`. Values above `100` steepen the tone curve; values below `100` flatten it. |
 | `--saturation`      | Saturation tunable. Range: `0..200`. Default: `100`. Values above `100` boost color saturation; `0` produces a neutral gray. |

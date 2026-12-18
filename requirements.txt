@@ -2,4 +2,4 @@
 av
 numpy
 torch==2.11.0+cu128
-nvidia-vfx==0.2.0.0
+nvidia-vfx==0.2.1.0

@@ -29,15 +29,21 @@ import av
 import torch
 
 from nvvfx import VideoSuperRes
-from video_io_utils import (
+
+from video_io import (
+    CudaStream,
     avframe_to_vfx_tensor,
+    profile_range,
+    vfx_tensor_to_avframe,
+)
+from video_io_utils import (
+    close_video_resources,
     codec_candidates_for_bit_depth,
     copy_color_metadata,
     print_video_info,
     resolve_bit_depth,
     stream_fps,
     stream_pix_fmt,
-    vfx_tensor_to_avframe,
 )
 
 HEVC_MAX = 8192
@@ -102,7 +108,6 @@ def main():
         sys.exit(1)
 
     gpu = 0
-    stream_ptr = torch.cuda.current_stream().cuda_stream
     bitrate = 16_000_000
 
     print("=" * 60)
@@ -116,122 +121,132 @@ def main():
     print()
 
     torch.cuda.set_device(gpu)
+    cuda_stream = CudaStream(gpu)
+    stream_ptr = cuda_stream.ptr
 
-    input_container = av.open(str(input_path))
-    input_stream = input_container.streams.video[0]
-    input_stream.thread_type = "AUTO"
-    input_pix_fmt = stream_pix_fmt(input_stream)
-    bit_depth = resolve_bit_depth(input_pix_fmt)
-
-    input_width = input_stream.codec_context.width
-    input_height = input_stream.codec_context.height
-    total_frames = input_stream.frames or 0
-    fps = stream_fps(input_stream)
-
-    output_width = input_width * args.scale
-    output_height = input_height * args.scale
-
-    print_video_info(
-        "Video info",
-        input_stream,
-        frames=total_frames,
-        format_label="Input format",
-    )
-    print()
-    print(f"Output resolution: {output_width}x{output_height}")
-    print()
-
-    image_encoding = (
-        VideoSuperRes.ImageEncoding.RGB10A2
-        if bit_depth == 10
-        else VideoSuperRes.ImageEncoding.RGB8
-    )
-    sr = VideoSuperRes(
-        device=gpu,
-        quality=quality,
-        strength=args.strength,
-        image_encoding=image_encoding,
-    )
-    sr.input_width = input_width
-    sr.input_height = input_height
-    sr.output_width = output_width
-    sr.output_height = output_height
-    sr.load()
-    print(f"Model loaded: {sr.is_loaded}")
-    print()
-
-    if output_height > HEVC_MAX or output_width > HEVC_MAX:
-        raise Exception(
-            f"Output resolution exceeds the HEVC maximum resolution of {HEVC_MAX}x{HEVC_MAX}"
-        )
-
-    frame_rate = Fraction(fps if fps else 30).limit_denominator(10000)
-
-    # Pick video codec: prefer HW (hevc_nvenc), fall back to SW (libx265).
-    codec_candidates = codec_candidates_for_bit_depth(bit_depth)
+    input_container = None
     output_container = None
-    video_stream = None
-    for name, pix_fmt in codec_candidates:
-        container = av.open(str(output_path), mode="w")
-        try:
-            stream = container.add_stream(name, rate=frame_rate)
-            stream.width = output_width
-            stream.height = output_height
-            stream.pix_fmt = pix_fmt
-            stream.bit_rate = bitrate
-            copy_color_metadata(input_stream.codec_context, stream.codec_context)
-            if name == "libx265":
-                stream.options = {"x265-params": "log-level=error"}
-            stream.codec_context.open()
-        except Exception:
-            container.close()
-            continue
-        output_container, video_stream, codec_name, output_pix_fmt = (
-            container,
-            stream,
-            name,
-            pix_fmt,
-        )
-        break
-
-    if video_stream is None:
-        tried = ", ".join(f"{name}/{pix_fmt}" for name, pix_fmt in codec_candidates)
-        print(f"Error: no usable H.265 encoder (tried {tried})")
-        sys.exit(1)
-
-    print(f"Encoder: {codec_name} ({output_pix_fmt})")
-
-    if total_frames:
-        print(f"Processing {total_frames} frames...")
-    else:
-        print("Processing frames...")
-    start_time = time.time()
-
-    processed = 0
+    sr = None
     try:
-        for frame in input_container.decode(input_stream):
-            rgb_input = avframe_to_vfx_tensor(frame, gpu, bit_depth)
-            if bit_depth == 10 and len(rgb_input.shape) != 2:
-                raise RuntimeError(f"10-bit VSR input packing failed: expected (H, W), got {tuple(rgb_input.shape)}")
+        input_container = av.open(str(input_path))
+        input_stream = input_container.streams.video[0]
+        input_stream.thread_type = "AUTO"
+        input_pix_fmt = stream_pix_fmt(input_stream)
+        bit_depth = resolve_bit_depth(input_pix_fmt)
 
-            torch.cuda.nvtx.range_push("VideoSuperRes")
-            output = sr.run(rgb_input, stream_ptr=stream_ptr)
-            rgb_output = torch.from_dlpack(output.image).clone()
-            torch.cuda.nvtx.range_pop()
+        input_width = input_stream.codec_context.width
+        input_height = input_stream.codec_context.height
+        total_frames = input_stream.frames or 0
+        fps = stream_fps(input_stream)
 
-            out_frame = vfx_tensor_to_avframe(rgb_output, bit_depth)
-            copy_color_metadata(input_stream.codec_context, out_frame)
-            for packet in video_stream.encode(out_frame):
-                output_container.mux(packet)
-            processed += 1
+        output_width = input_width * args.scale
+        output_height = input_height * args.scale
+
+        print_video_info(
+            "Video info",
+            input_stream,
+            frames=total_frames,
+            format_label="Input format",
+        )
+        print()
+        print(f"Output resolution: {output_width}x{output_height}")
+        print()
+
+        image_encoding = (
+            VideoSuperRes.ImageEncoding.RGB10A2
+            if bit_depth == 10
+            else VideoSuperRes.ImageEncoding.RGB8
+        )
+        sr = VideoSuperRes(
+            device=gpu,
+            quality=quality,
+            strength=args.strength,
+            image_encoding=image_encoding,
+        )
+        sr.input_width = input_width
+        sr.input_height = input_height
+        sr.output_width = output_width
+        sr.output_height = output_height
+        sr.load(stream_ptr=stream_ptr)
+        print(f"Model loaded: {sr.is_loaded}")
+        print()
+
+        if output_height > HEVC_MAX or output_width > HEVC_MAX:
+            raise Exception(
+                f"Output resolution exceeds the HEVC maximum resolution of {HEVC_MAX}x{HEVC_MAX}"
+            )
+
+        frame_rate = Fraction(fps if fps else 30).limit_denominator(10000)
+
+        # Pick video codec: prefer HW (hevc_nvenc), fall back to SW (libx265).
+        codec_candidates = codec_candidates_for_bit_depth(bit_depth)
+        video_stream = None
+        for name, pix_fmt in codec_candidates:
+            container = av.open(str(output_path), mode="w")
+            try:
+                stream = container.add_stream(name, rate=frame_rate)
+                stream.width = output_width
+                stream.height = output_height
+                stream.pix_fmt = pix_fmt
+                stream.bit_rate = bitrate
+                copy_color_metadata(input_stream.codec_context, stream.codec_context)
+                if name == "libx265":
+                    stream.options = {"x265-params": "log-level=error"}
+                stream.codec_context.open()
+            except Exception:
+                container.close()
+                continue
+            output_container, video_stream, codec_name, output_pix_fmt = (
+                container,
+                stream,
+                name,
+                pix_fmt,
+            )
+            break
+
+        if video_stream is None:
+            tried = ", ".join(f"{name}/{pix_fmt}" for name, pix_fmt in codec_candidates)
+            print(f"Error: no usable H.265 encoder (tried {tried})")
+            sys.exit(1)
+
+        print(f"Encoder: {codec_name} ({output_pix_fmt})")
+
+        if total_frames:
+            print(f"Processing {total_frames} frames...")
+        else:
+            print("Processing frames...")
+        start_time = time.time()
+
+        processed = 0
+        with cuda_stream.context():
+            for frame in input_container.decode(input_stream):
+                rgb_input = avframe_to_vfx_tensor(frame, gpu, bit_depth)
+                if bit_depth == 10 and len(rgb_input.shape) != 2:
+                    raise RuntimeError(
+                        f"10-bit VSR input packing failed: expected (H, W), got {tuple(rgb_input.shape)}"
+                    )
+
+                with profile_range("VideoSuperRes"):
+                    output = sr.run(rgb_input, stream_ptr=stream_ptr, non_blocking=True)
+                    rgb_output = cuda_stream.import_output(output)
+
+                out_frame = vfx_tensor_to_avframe(rgb_output, bit_depth)
+                # The CPU conversion completes GPU reads before releasing storage.
+                del rgb_output, output
+                copy_color_metadata(input_stream.codec_context, out_frame)
+                for packet in video_stream.encode(out_frame):
+                    output_container.mux(packet)
+                processed += 1
 
         for packet in video_stream.encode(None):
             output_container.mux(packet)
     finally:
-        if output_container is not None:
-            output_container.close()
-        input_container.close()
-        sr.close()
+        close_video_resources(
+            cuda_stream,
+            effect=sr,
+            input_container=input_container,
+            output_container=output_container,
+        )
 
     print()
     print_video_info(

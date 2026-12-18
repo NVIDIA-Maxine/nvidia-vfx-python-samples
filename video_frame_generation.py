@@ -30,15 +30,22 @@ import av
 import torch
 
 from nvvfx import VideoFrameGeneration
-from video_io_utils import (
+
+from video_io import (
+    CudaStream,
     avframe_to_vfx_tensor,
+    profile_range,
+    vfx_tensor_to_avframe,
+)
+
+from video_io_utils import (
+    close_video_resources,
     codec_candidates_for_bit_depth,
     copy_color_metadata,
     print_video_info,
     resolve_bit_depth,
     stream_fps,
     stream_pix_fmt,
-    vfx_tensor_to_avframe,
 )
 
 HEVC_MAX = 8192
@@ -57,7 +64,7 @@ def parse_timesteps(value: str) -> list[float]:
             "Timesteps must be in the open interval (0.0, 1.0)"
         )
     if any(
-        current >= following for current, following in zip(timesteps, timesteps[1:])
+        current >= following for current, following in zip(timesteps, timesteps[1:], strict=False)
     ):
         warnings.warn(
             "Timesteps are not strictly increasing; frames will be generated in the supplied order.",
@@ -146,7 +153,6 @@ def main():
         sys.exit(1)
 
     gpu = 0
-    stream_ptr = torch.cuda.current_stream().cuda_stream
     bitrate = 16_000_000
 
     print("=" * 60)
@@ -163,149 +169,155 @@ def main():
     print()
 
     torch.cuda.set_device(gpu)
+    cuda_stream = CudaStream(gpu)
+    stream_ptr = cuda_stream.ptr
 
-    input_container = av.open(str(input_path))
-    input_stream = input_container.streams.video[0]
-    input_stream.thread_type = "AUTO"
-    input_pix_fmt = stream_pix_fmt(input_stream)
-    bit_depth = resolve_bit_depth(input_pix_fmt)
-
-    input_width = input_stream.codec_context.width
-    input_height = input_stream.codec_context.height
-    total_frames = input_stream.frames or 0
-    fps = stream_fps(input_stream)
-
-    frames_per_pair = len(timesteps) + 1 if timesteps else args.multiplier
-    output_fps = (
-        args.target_fps if args.target_fps else (fps if fps else 30) * frames_per_pair
-    )
-
-    print("Video info:")
-    print(f"  Resolution: {input_width}x{input_height}")
-    print(f"  Input format: {input_pix_fmt or 'unknown'}")
-    print(f"  Bit depth:  {bit_depth}-bit")
-    if total_frames:
-        print(f"  Frames:     {total_frames}")
-    print(f"  Input FPS:  {fps:.2f}")
-    print(f"  Output FPS: {output_fps:.2f}")
-    print()
-
-    image_encoding = (
-        VideoFrameGeneration.ImageEncoding.RGB10A2
-        if bit_depth == 10
-        else VideoFrameGeneration.ImageEncoding.RGB8
-    )
-    vfg = VideoFrameGeneration(
-        mode=mode,
-        automatic_shot_change_detection_enabled=args.automatic_shot_change_detection,
-        device=gpu,
-        image_encoding=image_encoding,
-    )
-    vfg.input_width = input_width
-    vfg.input_height = input_height
-    vfg.frame_multiplier = args.multiplier
-    vfg.load()
-    print(f"Model loaded: {vfg.is_loaded}")
-    print()
-
-    if input_height > HEVC_MAX or input_width > HEVC_MAX:
-        raise Exception(
-            f"Output resolution exceeds the HEVC maximum resolution of {HEVC_MAX}x{HEVC_MAX}"
-        )
-
-    frame_rate = Fraction(output_fps if output_fps else 30).limit_denominator(10000)
-
-    # Pick video codec: prefer HW (hevc_nvenc), fall back to SW (libx265).
-    codec_candidates = codec_candidates_for_bit_depth(bit_depth)
+    input_container = None
     output_container = None
-    video_stream = None
-    for name, pix_fmt in codec_candidates:
-        container = av.open(str(output_path), mode="w")
-        try:
-            stream = container.add_stream(name, rate=frame_rate)
-            stream.width = input_width
-            stream.height = input_height
-            stream.pix_fmt = pix_fmt
-            stream.bit_rate = bitrate
-            copy_color_metadata(input_stream.codec_context, stream.codec_context)
-            stream.codec_context.open()
-        except Exception:
-            container.close()
-            continue
-        output_container, video_stream, codec_name, output_pix_fmt = (
-            container,
-            stream,
-            name,
-            pix_fmt,
+    vfg = None
+    try:
+        input_container = av.open(str(input_path))
+        input_stream = input_container.streams.video[0]
+        input_stream.thread_type = "AUTO"
+        input_pix_fmt = stream_pix_fmt(input_stream)
+        bit_depth = resolve_bit_depth(input_pix_fmt)
+
+        input_width = input_stream.codec_context.width
+        input_height = input_stream.codec_context.height
+        total_frames = input_stream.frames or 0
+        fps = stream_fps(input_stream)
+
+        frames_per_pair = len(timesteps) + 1 if timesteps else args.multiplier
+        output_fps = args.target_fps if args.target_fps else (fps if fps else 30) * frames_per_pair
+
+        print("Video info:")
+        print(f"  Resolution: {input_width}x{input_height}")
+        print(f"  Input format: {input_pix_fmt or 'unknown'}")
+        print(f"  Bit depth:  {bit_depth}-bit")
+        if total_frames:
+            print(f"  Frames:     {total_frames}")
+        print(f"  Input FPS:  {fps:.2f}")
+        print(f"  Output FPS: {output_fps:.2f}")
+        print()
+
+        image_encoding = (
+            VideoFrameGeneration.ImageEncoding.RGB10A2
+            if bit_depth == 10
+            else VideoFrameGeneration.ImageEncoding.RGB8
         )
-        break
+        vfg = VideoFrameGeneration(
+            mode=mode,
+            automatic_shot_change_detection_enabled=args.automatic_shot_change_detection,
+            device=gpu,
+            image_encoding=image_encoding,
+        )
+        vfg.input_width = input_width
+        vfg.input_height = input_height
+        vfg.frame_multiplier = args.multiplier
+        vfg.load(stream_ptr=stream_ptr)
+        print(f"Model loaded: {vfg.is_loaded}")
+        print()
 
-    if video_stream is None:
-        tried = ", ".join(f"{name}/{pix_fmt}" for name, pix_fmt in codec_candidates)
-        print(f"Error: no usable H.265 encoder (tried {tried})")
-        sys.exit(1)
-
-    print(f"Encoder: {codec_name} ({output_pix_fmt})")
-
-    if total_frames:
-        print(f"Processing {total_frames} frames...")
-    else:
-        print("Processing frames...")
-    start_time = time.time()
-
-    processed = 0
-    generated = 0
-    previous_frame = None
-    for frame in input_container.decode(input_stream):
-        current_frame = avframe_to_vfx_tensor(frame, gpu, bit_depth)
-        if bit_depth == 10 and len(current_frame.shape) != 2:
-            raise RuntimeError(
-                f"10-bit VFG input packing failed: expected (H, W), got {tuple(current_frame.shape)}"
+        if input_height > HEVC_MAX or input_width > HEVC_MAX:
+            raise Exception(
+                f"Output resolution exceeds the HEVC maximum resolution of {HEVC_MAX}x{HEVC_MAX}"
             )
 
-        if previous_frame is None:
-            output_frames = (current_frame,)
-        else:
-            output_frames = []
-            if timesteps:
-                for timestep in timesteps:
-                    torch.cuda.nvtx.range_push("VideoFrameGeneration")
-                    output = vfg.run_at_timestep(
-                        previous_frame,
-                        current_frame,
-                        timestep,
-                        stream_ptr=stream_ptr,
-                    )
-                    output_frames.append(torch.from_dlpack(output.image).clone())
-                    torch.cuda.nvtx.range_pop()
-                    generated += 1
-            else:
-                for frame_index in range(1, args.multiplier):
-                    torch.cuda.nvtx.range_push("VideoFrameGeneration")
-                    output = vfg.run(
-                        previous_frame,
-                        current_frame,
-                        frame_index=frame_index,
-                        stream_ptr=stream_ptr,
-                    )
-                    output_frames.append(torch.from_dlpack(output.image).clone())
-                    torch.cuda.nvtx.range_pop()
-                    generated += 1
-            output_frames.append(current_frame)
+        frame_rate = Fraction(output_fps if output_fps else 30).limit_denominator(10000)
 
-        for output_tensor in output_frames:
+        # Pick video codec: prefer HW (hevc_nvenc), fall back to SW (libx265).
+        codec_candidates = codec_candidates_for_bit_depth(bit_depth)
+        video_stream = None
+        for name, pix_fmt in codec_candidates:
+            container = av.open(str(output_path), mode="w")
+            try:
+                stream = container.add_stream(name, rate=frame_rate)
+                stream.width = input_width
+                stream.height = input_height
+                stream.pix_fmt = pix_fmt
+                stream.bit_rate = bitrate
+                copy_color_metadata(input_stream.codec_context, stream.codec_context)
+                stream.codec_context.open()
+            except Exception:
+                container.close()
+                continue
+            output_container, video_stream, codec_name, output_pix_fmt = (
+                container,
+                stream,
+                name,
+                pix_fmt,
+            )
+            break
+
+        if video_stream is None:
+            tried = ", ".join(f"{name}/{pix_fmt}" for name, pix_fmt in codec_candidates)
+            print(f"Error: no usable H.265 encoder (tried {tried})")
+            sys.exit(1)
+
+        print(f"Encoder: {codec_name} ({output_pix_fmt})")
+
+        if total_frames:
+            print(f"Processing {total_frames} frames...")
+        else:
+            print("Processing frames...")
+        start_time = time.time()
+
+        processed = 0
+        generated = 0
+        previous_frame = None
+        positions = timesteps if timesteps else range(1, args.multiplier)
+
+        def write_frame(output_tensor):
             out_frame = vfx_tensor_to_avframe(output_tensor, bit_depth)
             copy_color_metadata(input_stream.codec_context, out_frame)
             for packet in video_stream.encode(out_frame):
                 output_container.mux(packet)
-        previous_frame = current_frame
-        processed += 1
 
-    for packet in video_stream.encode(None):
-        output_container.mux(packet)
-    output_container.close()
-    input_container.close()
-    vfg.close()
+        with cuda_stream.context():
+            for frame in input_container.decode(input_stream):
+                current_frame = avframe_to_vfx_tensor(frame, gpu, bit_depth)
+                if bit_depth == 10 and len(current_frame.shape) != 2:
+                    raise RuntimeError(
+                        f"10-bit VFG input packing failed: expected (H, W), got {tuple(current_frame.shape)}"
+                    )
+
+                if previous_frame is not None:
+                    for position in positions:
+                        with profile_range("VideoFrameGeneration"):
+                            if timesteps:
+                                output = vfg.run_at_timestep(
+                                    previous_frame,
+                                    current_frame,
+                                    position,
+                                    stream_ptr=stream_ptr,
+                                    non_blocking=True,
+                                )
+                            else:
+                                output = vfg.run(
+                                    previous_frame,
+                                    current_frame,
+                                    frame_index=position,
+                                    stream_ptr=stream_ptr,
+                                    non_blocking=True,
+                                )
+                            rgb_output = cuda_stream.import_output(output)
+                        write_frame(rgb_output)
+                        del rgb_output, output
+                        generated += 1
+
+                write_frame(current_frame)
+                previous_frame = current_frame
+                processed += 1
+
+        for packet in video_stream.encode(None):
+            output_container.mux(packet)
+    finally:
+        close_video_resources(
+            cuda_stream,
+            effect=vfg,
+            input_container=input_container,
+            output_container=output_container,
+        )
 
     print()
     print_video_info(

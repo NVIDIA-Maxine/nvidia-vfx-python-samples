@@ -35,12 +35,20 @@ import av
 import torch
 from nvvfx import TrueHDR
 
+from video_io import (
+    CudaStream,
+    avframe_to_vfx_tensor,
+    profile_range,
+    rgb10a2_tensor_to_avframe,
+)
+
 from video_io_utils import (
-    avframe_to_rgb8_tensor,
+    close_video_resources,
     codec_candidates_for_bit_depth,
     print_video_info,
-    rgb10a2_tensor_to_avframe,
+    resolve_bit_depth,
     stream_fps,
+    stream_pix_fmt,
 )
 
 HEVC_MAX = 8192
@@ -169,7 +177,8 @@ def main():
 
     gpu = 0
     torch.cuda.set_device(gpu)
-    stream_ptr = torch.cuda.current_stream().cuda_stream
+    cuda_stream = CudaStream(gpu)
+    stream_ptr = cuda_stream.ptr
     bitrate = 16_000_000
 
     print("=" * 60)
@@ -198,6 +207,13 @@ def main():
         input_height = input_stream.codec_context.height
         total_frames = input_stream.frames or 0
         fps = stream_fps(input_stream)
+        input_pix_fmt = stream_pix_fmt(input_stream)
+        input_bit_depth = resolve_bit_depth(input_pix_fmt)
+        input_encoding = (
+            TrueHDR.ImageEncoding.RGB10A2
+            if input_bit_depth == 10
+            else TrueHDR.ImageEncoding.RGB8
+        )
 
         print_video_info(
             "Video info",
@@ -207,6 +223,22 @@ def main():
         )
         print()
 
+        # Warn on silent precision loss: inputs > 10-bit (yuv*12le, rgb48,
+        # rgba64, ...) fall into the RGB8 branch and get downconverted to
+        # 8-bit by FFmpeg before reaching the plugin.
+        if input_encoding == TrueHDR.ImageEncoding.RGB8 and input_pix_fmt and any(
+            tag in input_pix_fmt.lower()
+            for tag in ("12le", "12be", "14le", "14be", "16le", "16be",
+                        "rgb48", "rgba64", "bgr48", "bgra64")
+        ):
+            print(
+                f"Warning: pix_fmt '{input_pix_fmt}' exceeds 10-bit; TrueHDR will "
+                "process an 8-bit downconverted copy (precision loss). Convert the "
+                "source to 8-bit or 10-bit SDR for lossless input."
+            )
+        print(f"Input encoding: {input_encoding.name}")
+        print()
+
         thdr = TrueHDR(
             contrast=args.contrast,
             saturation=args.saturation,
@@ -214,8 +246,9 @@ def main():
             luminance=args.luminance,
             debanding_off=1 if args.debanding_off else 0,
             device=gpu,
+            input_encoding=input_encoding,
         )
-        thdr.load()
+        thdr.load(stream_ptr=stream_ptr)
         print(f"Model loaded: {thdr.is_loaded}")
         print()
 
@@ -272,49 +305,30 @@ def main():
             print("Processing frames...")
         start_time = time.time()
 
-        for frame in input_container.decode(input_stream):
-            rgb_input = avframe_to_rgb8_tensor(frame, gpu)
+        with cuda_stream.context():
+            for frame in input_container.decode(input_stream):
+                rgb_input = avframe_to_vfx_tensor(frame, gpu, input_bit_depth)
 
-            torch.cuda.nvtx.range_push("TrueHDR")
-            output = thdr.run(rgb_input, stream_ptr=stream_ptr)
-            rgb_output = torch.from_dlpack(output.image).clone()
-            torch.cuda.nvtx.range_pop()
+                with profile_range("TrueHDR"):
+                    output = thdr.run(rgb_input, stream_ptr=stream_ptr, non_blocking=True)
+                    rgb_output = cuda_stream.import_output(output)
 
-            out_frame = rgb10a2_tensor_to_avframe(rgb_output)
-            apply_hdr10_metadata(out_frame)
-            for packet in video_stream.encode(out_frame):
-                output_container.mux(packet)
-            processed += 1
+                out_frame = rgb10a2_tensor_to_avframe(rgb_output)
+                del rgb_output, output
+                apply_hdr10_metadata(out_frame)
+                for packet in video_stream.encode(out_frame):
+                    output_container.mux(packet)
+                processed += 1
 
         for packet in video_stream.encode(None):
             output_container.mux(packet)
     finally:
-        # Release resources in reverse order of acquisition. Collect close()
-        # failures so a partial failure doesn't stop the remaining releases,
-        # then surface them: if an exception from the try-block is already
-        # propagating, preserve it and just warn; otherwise raise the
-        # collected errors so they aren't silently lost.
-        cleanup_errors: list[str] = []
-        for label, resource in (
-            ("output_container", output_container),
-            ("input_container", input_container),
-            ("thdr", thdr),
-        ):
-            if resource is None:
-                continue
-            try:
-                resource.close()
-            except Exception as exc:
-                cleanup_errors.append(f"{label}: {type(exc).__name__}: {exc}")
-        if cleanup_errors:
-            joined = "; ".join(cleanup_errors)
-            if sys.exc_info()[0] is not None:
-                print(
-                    f"Warning: additional errors during cleanup: {joined}",
-                    file=sys.stderr,
-                )
-            else:
-                raise RuntimeError(f"Errors during cleanup: {joined}")
+        close_video_resources(
+            cuda_stream,
+            effect=thdr,
+            input_container=input_container,
+            output_container=output_container,
+        )
 
     print()
     print_video_info(
